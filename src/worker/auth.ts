@@ -56,6 +56,11 @@ export type AuthMode = 'password' | 'cf_access' | 'github' | 'anonymous';
 /** Browser account identity is distinct from native Access admission. Never trust HTTP headers. */
 const accessIdentities = new WeakMap<Request, string | null>();
 const accessAdmissions = new WeakSet<Request>();
+/** Even a failed lookup must not fall back to a less restrictive application flow. */
+export function hasNativeAccessContext(request: Request): boolean {
+  return accessIdentities.has(request);
+}
+
 /** Native ctx.access is set by the runtime only after Access authenticates this invocation. */
 export function hasVerifiedAccessContext(request: Request): boolean {
   return accessAdmissions.has(request);
@@ -73,9 +78,9 @@ export async function initializeAccessIdentity(
   const aud = ctx.access.aud;
   if (typeof aud !== 'string' || !/^[\x21-\x7e]{1,256}$/.test(aud)) return;
   accessAdmissions.add(request);
-  // Machine requests need native admission + their personal MCP token, not user profile data.
-  // Management APIs still resolve an email; /mcp/ and other paths are NOT this fast path.
-  if (new URL(request.url).pathname === '/mcp') return;
+  // Only exact machine endpoints use native admission plus their own capability instead of user profile data.
+  const path = new URL(request.url).pathname;
+  if (path === '/mcp' || /^\/api\/rdp\/device\/(register|challenge|standby|attach)$/.test(path)) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const identity = await Promise.race([

@@ -179,6 +179,8 @@ export interface Env {
   USER_DB: DurableObjectNamespace;
   SSH_SHARE: DurableObjectNamespace;
   IDLE_TIMEOUT?: string;
+  /** Optional 32-byte lowercase hex secret; enables the opt-in WebRTC RDP A/B prototype. */
+  RDP_AUTHORITY?: DurableObjectNamespace;
   TURNSTILE_SECRET?: string;
   TURNSTILE_SITEKEY?: string;
   // GitHub OAuth（可选，未配置则登录功能自动禁用）
@@ -199,6 +201,9 @@ export interface Env {
   ADMIN_PASSWORD_HASH?: string;
   // 强制 Cloudflare Access 模式（可选；运行时 ctx.access 自动感知，绝不信任原始身份标头）
   CF_ACCESS?: string;
+  MOBILE_AUTH?: DurableObjectNamespace;
+  /** Optional off switch; pairing with existing GitHub/password accounts is on by default. */
+  MOBILE_API_ENABLED?: string;
 }
 
 /** /api/config 下发的密码认证公开参数（盐与迭代数非机密，供浏览器预拉伸） */

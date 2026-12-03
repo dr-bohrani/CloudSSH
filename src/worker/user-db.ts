@@ -1,6 +1,7 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
-import { McpStore } from './mcp-store';
+import { McpConfigError, McpStore } from './mcp-store';
 import { RdpStore } from './rdp-store';
+import { RdpDevices } from './rdp-devices';
 import { executionName } from './mcp-auth';
 import type { McpActivity } from '../mcp-schema';
 import { resolveModelBudget } from '../ai-model-policy';
@@ -24,6 +25,9 @@ import { deserializeServerRow, parseStoredServerTags, serializeServerTags } from
 import { isValidTunnelHostname } from './tunnel-stream';
 import { extractPrivateKeyAndCertificate } from '../ssh/user-cert';
 import { sanitizeTeamName } from './cf-ssh-ca';
+import { type MobileGrant, mobileError, mobileJSON } from './mobile-authority';
+import { mobileSSHAvailability, mobileSSHRevision, mobileSSHSnapshot, type MobileSSHRow, sealMobileSSH } from './mobile-direct-ssh';
+import { mobileHash } from './mobile-auth-proof';
 
 const AUTH_METHODS = new Set(['password', 'publickey', 'none']);
 const MAX_JUMP_HOSTS = 3;
@@ -453,6 +457,11 @@ export class UserDBDO {
     this.db.exec('DROP TABLE IF EXISTS server_task_checkpoints');
   }
 
+  // Only the resident RDP standby uses the Hibernation API. Its exact ping is handled by the runtime.
+  webSocketMessage(ws: WebSocket): void { RdpDevices.unexpected(ws); }
+  webSocketError(ws: WebSocket): void { RdpDevices.unexpected(ws); }
+  webSocketClose(ws: WebSocket): void { try { ws.close(1000); } catch { /* already closed */ } }
+
   async fetch(request: Request): Promise<Response> {
     try {
       const url = new URL(request.url);
@@ -463,6 +472,7 @@ export class UserDBDO {
           this.db, callback => this.mcpState.storage.transactionSync(callback),
           (value, id) => this.encryptCredential(value, id),
           (value, id) => this.decryptCredential(value, id),
+          this.mcpState,
         );
         return await this.rdpStore.handle(request);
       }
@@ -496,6 +506,19 @@ export class UserDBDO {
       }
       if (path === '/internal/session/delete' && request.method === 'POST') {
         return this.handleSessionDelete(request);
+      }
+
+      if (path === '/internal/mobile/me' && request.method === 'POST') {
+        const { userId } = await request.json<{ userId: number }>();
+        const user = Number.isSafeInteger(userId) && userId > 0
+          ? this.one<{ username: string }>('SELECT username FROM users WHERE id=?', userId) : null;
+        return user ? mobileJSON({ username: user.username.slice(0, 160) }) : mobileError('unauthorized', 401);
+      }
+      if (path === '/internal/mobile/servers' && request.method === 'POST') {
+        return await this.handleMobileServers(request);
+      }
+      if (path === '/internal/mobile/edit-server' && request.method === 'POST') {
+        return await this.handleMobileServerEdit(request);
       }
 
       // --- 服务器 CRUD ---
@@ -1000,6 +1023,61 @@ export class UserDBDO {
   }
 
   // ==================== 服务器 CRUD ====================
+
+  private async handleMobileServers(request: Request): Promise<Response> {
+    this.ensureCfSshCaTeamColumn();
+    const body = await request.json<{ userId: number; after?: number; origin?: string; grant?: MobileGrant }>();
+    const { userId } = body;
+    if (!Number.isSafeInteger(userId) || userId < 1) return mobileError('unauthorized', 401);
+    const select = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method, s.credential,
+      s.transport_type, s.jump_server_id, s.cf_ssh_ca_team, s.tags, s.os, k.fingerprint
+      FROM servers s LEFT JOIN known_hosts k ON k.user_id=s.user_id AND k.host=s.host AND k.port=s.port
+      WHERE s.user_id=?`;
+    if (!body.grant) {
+      const after = body.after ?? null;
+      const rows = this.query<MobileSSHRow>(`${select} AND (? IS NULL OR s.id < ?) ORDER BY s.id DESC LIMIT 41`, userId, after, after);
+      const servers = await Promise.all(rows.slice(0, 40).map(async (row) => ({
+        id: row.id, name: row.name, host: row.host, port: row.port, authMethod: row.auth_method,
+        tags: parseStoredServerTags(row.tags), os: row.os,
+        status: mobileSSHAvailability(row), revision: await mobileSSHRevision(row),
+        editRevision: await mobileHash(JSON.stringify([row.name, row.tags])),
+      })));
+      return mobileJSON({ servers, nextCursor: rows.length > 40 ? servers.at(-1)?.id : null });
+    }
+    const { grant, origin } = body;
+    if (!origin || grant.userId !== userId || grant.expiresAtMS <= Date.now()) {
+      return mobileError('unauthorized', 401);
+    }
+    const load = () => this.one<MobileSSHRow>(`${select} AND s.id=?`, userId, grant.serverId);
+    const row = load();
+    if (!row) return mobileError('not_found', 404);
+    const status = mobileSSHAvailability(row);
+    if (status !== 'ready') return mobileError(status, 409);
+    const snapshot = mobileSSHSnapshot(row);
+    if (await mobileSSHRevision(row) !== grant.revision) return mobileError('server_changed', 409);
+    const secret = row.auth_method === 'password' ? await this.decryptCredential(row.credential, userId) : null;
+    const result = await sealMobileSSH(origin, grant, row, secret);
+    const latest = load();
+    if (!latest || mobileSSHSnapshot(latest) !== snapshot || grant.expiresAtMS <= Date.now()) {
+      return mobileError('server_changed', 409);
+    }
+    return mobileJSON(result);
+  }
+
+  private async handleMobileServerEdit(request: Request): Promise<Response> {
+    const { userId, serverId, editRevision, name, tags } = await request.json<{
+      userId: number; serverId: number; editRevision: string; name: string; tags: string[];
+    }>();
+    const current = this.one<{ name: string; tags: string }>('SELECT name, tags FROM servers WHERE id=? AND user_id=?', serverId, userId);
+    if (!current) return mobileError('not_found', 404);
+    if (await mobileHash(JSON.stringify([current.name, current.tags])) !== editRevision) return mobileError('server_changed', 409);
+    // This endpoint changes only two display fields; an interleaved write to either field
+    // or deletion cannot be overwritten by stale mobile state. Changes to secrets are untouched.
+    const updated = this.one(`UPDATE servers SET name=?, tags=?, updated_at=datetime('now')
+      WHERE id=? AND user_id=? AND name=? AND tags IS ? RETURNING id`,
+      name, serializeServerTags(tags), serverId, userId, current.name, current.tags);
+    return updated ? mobileJSON({}) : mobileError('server_changed', 409);
+  }
 
   private handleGetServers(userId: number): Response {
     const rows = this.query<ServerRow>(
@@ -1557,14 +1635,7 @@ export class UserDBDO {
         this.connectTokens.delete(token);
       }
     }
-    const execution = this.env.MCP_EXECUTION;
-    if (pool && execution) {
-      try {
-        await execution.get(execution.idFromName(executionName(pool))).fetch(
-          new Request(`https://internal/invalidate/${serverId}`, { method: 'POST', signal: AbortSignal.timeout(4000) })
-        );
-      } catch { /* Already committed; subsequent calls recheck grants. Idle pools expire. */ }
-    }
+    if (pool) await this.invalidateMcpPool(pool, serverId);
     return Response.json({ success: true });
   }
 
@@ -2249,16 +2320,39 @@ export class UserDBDO {
     return Response.json({ token });
   }
 
+  private async invalidateMcpPool(pool: { routeKey: string; id: string }, serverId?: number): Promise<void> {
+    const execution = this.env.MCP_EXECUTION;
+    if (!execution) return;
+    const path = serverId === undefined ? '/invalidate' : `/invalidate/${serverId}`;
+    try {
+      await execution.get(execution.idFromName(executionName(pool))).fetch(
+        new Request(`https://internal${path}`, { method: 'POST', signal: AbortSignal.timeout(4000) })
+      );
+    } catch { /* Already committed; subsequent calls recheck the DB. Idle pools expire. */ }
+  }
+
   private async handleMcp(request: Request): Promise<Response> {
     const body = await request.json<{ action: string; userId: number; routeKey: string; modeTag: string;
-      token: string; id: string; input: unknown; serverId: number; activity: McpActivity }>();
+      token: string; expectedId: string; input: unknown; serverId: number; activity: McpActivity }>();
     const store = this.mcpStore;
-    if (['settings', 'create', 'update', 'credentials'].includes(body.action)) {
+    if (['settings', 'create', 'update', 'credentials', 'rotate'].includes(body.action)) {
       try {
         if (body.action === 'settings') return Response.json(store.get(body.userId, body.routeKey, body.modeTag));
         if (body.action === 'credentials') return Response.json(await store.credentials(body.userId, body.routeKey, body.modeTag));
+        if (body.action === 'rotate') {
+          const { id, previousId } = await store.rotate(body.userId, body.routeKey, body.modeTag, body.expectedId);
+          // Never look up the current generation for cleanup: it may already be in use.
+          this.mcpState.waitUntil(this.invalidateMcpPool({ routeKey: body.routeKey, id: previousId }));
+          return Response.json({ id });
+        }
         return Response.json(await store[body.action === 'create' ? 'create' : 'update'](body.userId, body.routeKey, body.modeTag, body.input));
-      } catch { return Response.json({ error: 'invalid_mcp_configuration' }, { status: 400 }); }
+      } catch (error) {
+        if (error instanceof McpConfigError)
+          return Response.json({ error: error.code }, { status: error.code === 'mcp_config_changed' ? 409 : 404 });
+        return body.action === 'rotate'
+          ? Response.json({ error: 'mcp_rotation_failed' }, { status: 500 })
+          : Response.json({ error: 'invalid_mcp_configuration' }, { status: 400 });
+      }
     }
     if (body.action === 'activity') return Response.json(store.activity(body.userId));
     if (body.action === 'owns_server') {
