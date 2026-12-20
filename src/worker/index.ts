@@ -1,5 +1,6 @@
 import { normalizeAIBaseUrl } from '../ai-endpoint';
 import { readProviderModelLimits } from '../ai-model-policy';
+import { getAIRequestHeaders } from './agent/ai-request-headers';
 import { type LegacyRsaRetry, parseLegacyRsaRetry } from '../known-hosts-schema';
 import {
   normalizeMobileShortcutsPayload,
@@ -11,7 +12,7 @@ import {
   normalizeUserThemePayload,
   THEME_MAX_BYTES,
 } from '../theme-schema';
-import { ALLOWED_LOCATION_HINTS, type Env, type SSHConnectionConfig } from '../types';
+import { ALLOWED_LOCATION_HINTS, type Env, type SSHConnectionConfig, type UserInfo } from '../types';
 import {
   getAuthenticatedUser,
   getCFAccessEmail,
@@ -36,14 +37,11 @@ import {
 import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } from './admin-binding-state';
 import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
+import { servePwaAsset } from './pwa';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
-import { handleMcp, handleMcpManagement } from './mcp';
-import { handleMobileAPI } from './mobile-api';
-import { isMobileApiPath, mobilePairingMode } from './mobile-discovery';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
 export { MCPExecutionDO } from './mcp-execution';
-export { MobileAuthDO } from './mobile-authority';
 
 export { SSHSessionDO } from './durable-object';
 export { SSHShareDO } from './share-do';
@@ -196,6 +194,8 @@ export default {
     try {
       await initializeAccessIdentity(request, ctx);
       const url = new URL(request.url);
+      const asset = servePwaAsset(request, url.pathname);
+      if (asset) return asset;
 
       // SameSite cookies also reach sibling origins. Reject browser-originated
       // cross-origin writes, while retaining existing non-browser API clients.
@@ -206,20 +206,23 @@ export default {
         }
       }
 
+      // Retired native clients must never receive the SPA fallback or reach account storage.
+      if (url.pathname === '/api/mobile' || url.pathname.startsWith('/api/mobile/')) {
+        return Response.json({ error: 'mobile_api_retired' }, { status: 410, headers: { 'Cache-Control': 'no-store' } });
+      }
       const publicMetadata = ['/api/health', '/api/version', '/api/verify'].includes(url.pathname);
       if (!publicMetadata && (url.pathname.startsWith('/api/') || url.pathname === '/mcp' || isRdpRoute(url.pathname) ||
           (rdpAssets && url.pathname === '/')) &&
           (env.ADMIN_PASSWORD_HASH?.trim() || (!hasNativeAccessContext(request) && env.CF_ACCESS !== 'true'))) {
         await loadAdminBinding(request, env);
       }
-      if (isMobileApiPath(url.pathname)) return await handleMobileAPI(request, url, env);
       if (isRdpRoute(url.pathname)) return await handleRdp(request, url, env, rdpAssets, ctx);
       if (url.pathname === '/__rdp-preview' || url.pathname.startsWith('/__rdp-preview/')) {
         return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
       }
-      if (url.pathname === '/mcp') return await handleMcp(request, env);
+      if (url.pathname === '/mcp') return await (await import('./mcp')).handleMcp(request, env);
       if (url.pathname.startsWith('/api/mcp/')) {
-        const response = await handleMcpManagement(request, env);
+        const response = await (await import('./mcp')).handleMcpManagement(request, env);
         const headers = new Headers(response.headers);
         headers.set('Cache-Control', 'no-store');
         return new Response(response.body, { status: response.status, headers });
@@ -228,7 +231,7 @@ export default {
       // ==================== Auth Routes ====================
 
       if (url.pathname === '/api/auth/github') {
-        return handleGitHubAuth(request, env);
+        return await handleGitHubAuth(request, env);
       }
 
       if (url.pathname === '/api/auth/callback') {
@@ -242,7 +245,7 @@ export default {
       }
 
       if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
-        return handleLogout(request, env);
+        return await handleLogout(request, env);
       }
 
       // ==================== 单管理员密码登录 ====================
@@ -252,19 +255,19 @@ export default {
       }
 
       if (url.pathname === '/api/auth/me') {
-        return handleGetMe(request, env);
+        return await handleGetMe(request, env);
       }
 
       // ==================== 一次性 SSH 分享公开兑换 ====================
 
       if (url.pathname === '/api/share/claim' && request.method === 'POST') {
-        return handleShareClaim(request, url, env);
+        return await handleShareClaim(request, url, env);
       }
 
       // ==================== 分享管理与审计（需认证） ====================
 
       if (url.pathname.startsWith('/api/shares/')) {
-        return handleShareOwnerRoute(request, url, env);
+        return await handleShareOwnerRoute(request, url, env);
       }
 
       // ==================== Servers Routes (需认证) ====================
@@ -277,25 +280,34 @@ export default {
       // ==================== Theme Routes（登录用户跨环境同步） ====================
 
       if (url.pathname === '/api/user/theme') {
-        return handleThemeRoute(request, env);
+        return await handleThemeRoute(request, env);
       }
 
       // ==================== 移动端快捷键配置 Routes (需认证) ====================
 
       if (url.pathname === '/api/user/mobile-shortcuts') {
-        return handleMobileShortcutsRoute(request, env);
+        return await handleMobileShortcutsRoute(request, env);
+      }
+
+      // ==================== 服务器到期提醒配置 Routes (需认证) ====================
+
+      if (
+        url.pathname === '/api/user/expiry-reminders' ||
+        url.pathname === '/api/user/expiry-reminders/test'
+      ) {
+        return await handleExpiryRemindersRoute(request, url, env);
       }
 
       // ==================== known_hosts Routes (需认证) ====================
 
       if (url.pathname === '/api/known-hosts' || url.pathname.startsWith('/api/known-hosts/')) {
-        return handleKnownHostsRoute(request, url, env);
+        return await handleKnownHostsRoute(request, url, env);
       }
 
       // ==================== 命令片段 Routes (需认证) ====================
 
       if (url.pathname === '/api/snippets' || url.pathname.startsWith('/api/snippets/')) {
-        return handleSnippetsRoute(request, url, env);
+        return await handleSnippetsRoute(request, url, env);
       }
 
       // ==================== 凭据库 Routes (需认证) ====================
@@ -307,7 +319,7 @@ export default {
       // ==================== AI Config Routes (需认证) ====================
 
       if (url.pathname === '/api/ai/config' || url.pathname === '/api/ai/models') {
-        return handleAIRoute(request, url, env);
+        return await handleAIRoute(request, url, env);
       }
 
       // ==================== Turnstile Verify ====================
@@ -342,7 +354,7 @@ export default {
       // ==================== SSH WebSocket ====================
 
       if (url.pathname === '/api/ssh/sftp') {
-        return handleSFTPAttachConnection(request, env);
+        return await handleSFTPAttachConnection(request, env);
       }
 
       if (url.pathname === '/api/ssh') {
@@ -359,13 +371,13 @@ export default {
         const resumeToken = url.searchParams.get('resume_token');
         const resumeSession = url.searchParams.get('session');
         if (resumeToken && resumeSession) {
-          return handleResumeSSHConnection(request, env, resumeSession, resumeToken);
+          return await handleResumeSSHConnection(request, env, resumeSession, resumeToken);
         }
 
         // Check for one-time-token (from server management connect)
         const connectToken = url.searchParams.get('token');
         if (connectToken) {
-          return handleTokenSSHConnection(request, env, connectToken);
+          return await handleTokenSSHConnection(request, env, connectToken);
         }
         const shareRef = url.searchParams.get('share_ref');
         const shareTicket = url.searchParams.get('share_ticket');
@@ -373,7 +385,7 @@ export default {
           if (!shareRef || !shareTicket) {
             return Response.json({ error: 'Missing share connection ticket' }, { status: 403 });
           }
-          return handleShareSSHConnection(request, env, shareRef, shareTicket);
+          return await handleShareSSHConnection(request, env, shareRef, shareTicket);
         }
 
         // Verify Turnstile if secret is configured
@@ -405,7 +417,7 @@ export default {
           }
         }
 
-        return handleSSHConnection(request, env);
+        return await handleSSHConnection(request, env);
       }
 
       if (url.pathname === '/api/health') {
@@ -414,7 +426,7 @@ export default {
 
       // Public, cached metadata only; never tied to sessions or user credentials.
       if (url.pathname === '/api/version') {
-        return handleVersionCheck(request);
+        return await handleVersionCheck(request);
       }
 
       // ==================== Cloudflare SSH CA 签发代理 ====================
@@ -442,7 +454,6 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
-          ...(mobilePairingMode(request, url, env) ? { mobilePairingEnabled: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),
@@ -1136,6 +1147,74 @@ async function handleCredentialsRoute(request: Request, url: URL, env: Env): Pro
   return Response.json({ error: 'Not Found' }, { status: 404 });
 }
 
+// ==================== Expiry reminder routes ====================
+
+async function handleExpiryRemindersRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const user = await getAuthenticatedUser(request, env);
+  if (!user) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
+
+  if (request.method !== 'GET') {
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== url.origin) {
+      return Response.json({ error: 'Forbidden' }, { status: 403 });
+    }
+  }
+
+  const stub = getUserDBStub(env, await userDbRouteKey(user));
+
+  if (url.pathname === '/api/user/expiry-reminders' && request.method === 'GET') {
+    return stub.fetch(
+      new Request(`http://internal/internal/expiry-reminders?user_id=${user.id}`, {
+        method: 'GET',
+      })
+    );
+  }
+
+  if (url.pathname === '/api/user/expiry-reminders' && request.method === 'PUT') {
+    let body: Record<string, unknown>;
+    try {
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    return stub.fetch(
+      new Request('http://internal/internal/expiry-reminders', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, user_id: user.id }),
+      })
+    );
+  }
+
+  if (url.pathname === '/api/user/expiry-reminders/test' && request.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      const parsed: unknown = await request.json();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    return stub.fetch(
+      new Request('http://internal/internal/expiry-reminders/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, user_id: user.id }),
+      })
+    );
+  }
+
+  return Response.json({ error: 'Method not allowed' }, { status: 405 });
+}
+
 // ==================== AI config routes ====================
 
 function isSameBaseUrl(urlA: string, urlB: string): boolean {
@@ -1279,6 +1358,7 @@ async function handleAIModelsProxy(
     const res = await fetch(modelsUrl, {
       redirect: 'manual', // Cloudflare Workers only supports 'follow' or 'manual'
       headers: {
+        ...getAIRequestHeaders(),
         Authorization: `Bearer ${effectiveApiKey}`,
       },
       signal: AbortSignal.timeout(10000),
@@ -1411,7 +1491,7 @@ async function handleResumeSSHConnection(
 
   const accessMode = resolveAuthMode(env, request) === 'cf_access';
   const loginRequired = isAuthRequired(env) || accessMode;
-  const authenticated = loginRequired ? await getAuthenticatedUser(request, env) : null;
+  const authenticated = loginRequired ? await getAuthenticatedUser(request, env) : undefined;
   // Access lookup failures remain fail-closed. A public share recipient, however,
   // may resume only a device-bound share; the DO checks its actual stored policy.
   if (accessMode && !authenticated) {
@@ -1432,7 +1512,7 @@ async function handleResumeSSHConnection(
   headers.delete('x-ssh-config');
   headers.delete('x-share-device-key');
   headers.delete('x-ssh-share-resume-only');
-  await setAdminAttachmentScope(request, env, headers);
+  await setAdminAttachmentScope(request, env, headers, authenticated);
   if (shareResumeOnly) headers.set('x-ssh-share-resume-only', 'true');
 
   return stub.fetch(new Request(doUrl.toString(), { headers }));
@@ -1445,6 +1525,10 @@ async function handleShareClaim(request: Request, url: URL, env: Env): Promise<R
       status: 429,
       headers: { 'Retry-After': String(retryAfter) },
     });
+  }
+  const scope = shareAuthScope(request, env);
+  if (scope.authMode === 'cf_access' && !getCFAccessEmail(request)) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
   let body: { token?: string; devicePubKey?: string };
   try {
@@ -1468,7 +1552,7 @@ async function handleShareClaim(request: Request, url: URL, env: Env): Promise<R
     new Request('http://internal/internal/claim', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: body.token, devicePubKey: body.devicePubKey, ...adminShareScope(request, env) }),
+      body: JSON.stringify({ token: body.token, devicePubKey: body.devicePubKey, ...scope }),
     })
   );
   if (!claimResponse.ok) return claimResponse;
@@ -1526,9 +1610,10 @@ async function handleShareOwnerRoute(request: Request, url: URL, env: Env): Prom
   return new Response('Method Not Allowed', { status: 405 });
 }
 
-function adminShareScope(request: Request, env: Env) {
-  const binding = resolveAuthMode(env, request) === 'cf_access' ? null : currentAdminBinding(request);
-  return binding ? { adminOwner: String(binding.githubId), adminRevision: binding.revision } : {};
+function shareAuthScope(request: Request, env: Env) {
+  const authMode = resolveAuthMode(env, request);
+  const binding = authMode === 'cf_access' ? null : currentAdminBinding(request);
+  return { authMode, ...(binding ? { adminOwner: String(binding.githubId), adminRevision: binding.revision } : {}) };
 }
 
 async function handleShareSSHConnection(
@@ -1546,6 +1631,10 @@ async function handleShareSSHConnection(
   if (!/^[A-Za-z0-9_-]{40,128}$/.test(shareRef) || !/^[A-Za-z0-9_-]{40,128}$/.test(ticket)) {
     return Response.json({ error: 'Invalid share connection ticket' }, { status: 400 });
   }
+  const scope = shareAuthScope(request, env);
+  if (scope.authMode === 'cf_access' && !getCFAccessEmail(request)) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
 
   const sessionName = `share-session:${crypto.randomUUID()}`;
   const shareStub = env.SSH_SHARE.get(env.SSH_SHARE.idFromName(shareRef));
@@ -1553,7 +1642,7 @@ async function handleShareSSHConnection(
     new Request('http://internal/internal/connect/consume', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket, sessionName, ...adminShareScope(request, env) }),
+      body: JSON.stringify({ ticket, sessionName, ...scope }),
     })
   );
   if (!configResponse.ok) return configResponse;
@@ -1693,6 +1782,10 @@ async function handleTokenSSHConnection(
   return doStub.fetch(doRequest);
 }
 
+const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
+const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
+
 async function handleSFTPAttachConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');
   if (upgradeHeader !== 'websocket') {
@@ -1704,11 +1797,18 @@ async function handleSFTPAttachConnection(request: Request, env: Env): Promise<R
   if (!hasSameWebSocketOrigin(request, url)) {
     return new Response('Forbidden', { status: 403 });
   }
+  if (resolveAuthMode(env, request) === 'cf_access' && !getCFAccessEmail(request)) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
 
   const sessionName = url.searchParams.get('session');
   const token = url.searchParams.get('token');
-  if (!sessionName || !token) {
-    return Response.json({ error: 'Missing SFTP attach token' }, { status: 403 });
+  if (!sessionName || !token || !sshSessionNamePattern.test(sessionName) || !sessionUuidPattern.test(token)) {
+    return Response.json({ error: 'Invalid SFTP attach token' }, { status: 403 });
+  }
+  const retryAfter = getRateLimitRetryAfter(request.headers.get('CF-Connecting-IP'));
+  if (retryAfter !== null) {
+    return new Response('Too Many Requests', { status: 429, headers: { 'Retry-After': String(retryAfter) } });
   }
 
   const doId = env.SSH_SESSION.idFromName(sessionName);
@@ -1720,11 +1820,11 @@ async function handleSFTPAttachConnection(request: Request, env: Env): Promise<R
   return stub.fetch(new Request(request, { headers }));
 }
 
-async function setAdminAttachmentScope(request: Request, env: Env, headers: Headers): Promise<void> {
+async function setAdminAttachmentScope(request: Request, env: Env, headers: Headers, authenticated?: UserInfo | null): Promise<void> {
   headers.delete('x-ssh-admin-binding');
   const binding = currentAdminBinding(request);
   if (!binding || resolveAuthMode(env, request) === 'cf_access') return;
-  const authorized = await getAuthenticatedUser(request, env);
+  const authorized = authenticated === undefined ? await getAuthenticatedUser(request, env) : authenticated;
   const digest = authorized ? await bindingDigest(parseCookies(request).session) : '';
   headers.set('x-ssh-admin-binding', `${binding.githubId}:${digest}`);
 }

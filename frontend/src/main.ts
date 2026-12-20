@@ -1,5 +1,6 @@
 import type { LegacyRsaRetry } from '../../src/known-hosts-schema';
 import { AIConfigPanel } from './ai-config';
+import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
@@ -24,7 +25,6 @@ import {
   type BuiltInThemeName,
   isBuiltInTheme,
   normalizeImportedTheme,
-  THEME_MAX_BYTES,
 } from './theme';
 import { LiquidSegmentedThemeControl } from './theme-segmented';
 import { LiquidSegmentedDrawerControl } from './drawer-segmented';
@@ -32,8 +32,8 @@ import { customThemeModal, customThemeStore } from './custom-theme-manager';
 import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { notify } from './ui-feedback';
 import { initVersionNotice } from './version-notice';
+import { initPwa } from './pwa';
 import { McpManager } from './mcp-manager';
-import { MobileDevicesManager } from './mobile-devices';
 import { rdpEntryId, RdpWorkspace } from './rdp-workspace';
 import { serverOwnerKey } from './server-removal';
 import { mountAssistantIcons } from './assistant-icons';
@@ -59,7 +59,6 @@ const snippetManager = new SnippetManager({
   onStateChange: () => syncDrawerSegmentedControl(),
 });
 
-const mobileDevicesManager = new MobileDevicesManager();
 const mcpManager = new McpManager(() => {
   if (!isLoggedIn || sharedSessionMode) return null;
   const tab = tabManager?.getActiveTab();
@@ -170,8 +169,7 @@ function activateTerminalView(): void {
   document.getElementById('auth-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.add('hidden');
   document.getElementById('user-space-section')!.classList.remove('flex');
-  document.getElementById('server-modal')?.classList.add('hidden');
-  document.getElementById('server-modal')?.classList.remove('flex');
+  serverList?.hideModal();
   document.getElementById('terminal-section')!.classList.remove('hidden');
   document.getElementById('terminal-section')!.classList.add('flex');
   document.body.classList.add('terminal-active');
@@ -182,8 +180,9 @@ function activateTerminalView(): void {
 
 function showTerminalSection(): void {
   if (!tabManager || !tabManager.hasAnyTab()) return;
-  tabManager.getActiveTab()?.agentPanel?.rejectPendingConfirmation(false);
   activateTerminalView();
+  tabManager.setTerminalViewActive(true);
+  syncDrawerSegmentedControl();
   const terminal = tabManager.getActiveTab()?.terminal;
   terminal?.setRemoteCopyVisible(true);
   terminal?.fit();
@@ -198,15 +197,12 @@ function bindBackToTerminalButtons(): void {
   });
   // 支持 Esc 快速返回已有的终端会话
   document.addEventListener('keydown', (event) => {
-    // RDP owns the foreground, including its toolbar and fullscreen exit. Leave the SSH view untouched.
-    if (event.key !== 'Escape' || document.querySelector('dialog.rdp-workspace[open]')) return;
+    if (event.key !== 'Escape' || event.defaultPrevented) return;
     const terminalHidden =
       document.getElementById('terminal-section')?.classList.contains('hidden') ?? true;
     if (!terminalHidden) return;
     if (!tabManager?.hasAnyTab()) return;
-    const activeModal = document.getElementById('server-modal');
-    // 若服务器编辑弹窗打开，优先关闭弹窗而非返回终端
-    if (activeModal && !activeModal.classList.contains('hidden')) return;
+    if (document.querySelector('dialog[open], [aria-modal="true"]:not(dialog, .hidden, [hidden])')) return;
     event.preventDefault();
     showTerminalSection();
   });
@@ -282,11 +278,17 @@ function initTerminalTab(): void {
 
 // ==================== 页面切换 ====================
 
-function deactivateTerminalView(): void {
+function deactivateTerminalView(reason: 'leave' | 'server-picker' = 'leave'): void {
   const terminal = tabManager?.getActiveTab()?.terminal;
   terminal?.cancelPendingPaste();
   terminal?.setRemoteCopyVisible(false);
-  closeAllDrawers();
+  if (reason === 'server-picker') {
+    tabManager?.setTerminalViewActive(false);
+    snippetManager.close();
+    terminalDrawerControl?.setActive(null);
+  } else {
+    closeAllDrawers();
+  }
   mobileTerminalController.leaveTerminal();
   document.getElementById('terminal-section')!.classList.add('hidden');
   document.getElementById('terminal-section')!.classList.remove('flex');
@@ -295,13 +297,13 @@ function deactivateTerminalView(): void {
 
 function showAuthSection(): boolean {
   closeAdminGitHubBinding();
+  expiryReminderPanel.close();
   const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
   if (bindingButton) {
     bindingButton.hidden = true;
     bindingButton.onclick = null;
   }
   mcpManager.setIdentity(null);
-  mobileDevicesManager.setIdentity(null);
   if (!appConfig) return false;
   if (window.crossOriginIsolated && appConfig.rdpEnabled && location.search !== '?signin') {
     // A signed-out page needs the ordinary non-isolated document for OAuth/Turnstile.
@@ -325,7 +327,8 @@ function showAuthSection(): boolean {
   if (!connectionForm) {
     connectionForm = new ConnectionForm({
       config: appConfig,
-      getTabManager,
+      openTerminal: (label, hostInfo) => showTerminalWithNewTab(label, hostInfo).tab,
+      closeTerminal: (id) => getTabManager().closeTab(id),
     });
   }
   syncConnectionBackButtons();
@@ -341,7 +344,6 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
   bindingButton.hidden = !canManageAdminBinding;
   bindingButton.onclick = canManageAdminBinding ? () => void openAdminGitHubBinding(config) : null;
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
-  mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
   currentGithubId = user.github_id;
@@ -406,12 +408,8 @@ function showConnectionPage(): void {
 }
 
 function showConnectionPageConfirmed(): void {
-  closeAllDrawers();
-
-  // 如果还有活跃标签，不需要隐藏终端区域；只需要覆盖显示连接页面
-  // 但为了简单起见，我们先切回对应的入口页面
   if (isLoggedIn) {
-    deactivateTerminalView();
+    deactivateTerminalView('server-picker');
     document.getElementById('user-space-section')!.classList.remove('hidden');
     document.getElementById('user-space-section')!.classList.add('flex');
     requestAnimationFrame(() => {
@@ -464,11 +462,11 @@ function showTerminalWithNewTab(
   displayLabel: string,
   hostInfo?: SSHHostInfo
 ): { tab: ReturnType<TabManager['createTab']>; terminal: SSHTerminal } {
-  closeAllDrawers();
   activateTerminalView();
 
   const tm = getTabManager();
   const tab = tm.createTab(displayLabel, hostInfo);
+  tm.setTerminalViewActive(true);
   document.getElementById('mobile-shortcuts-terminal-btn')?.classList.toggle('hidden', !isLoggedIn || sharedSessionMode);
 
   return { tab, terminal: tab.terminal };
@@ -691,9 +689,16 @@ document.getElementById('mobile-snippets-btn')?.addEventListener('click', toggle
 // ==================== AI Agent 面板设置 ====================
 
 const aiConfigPanel = new AIConfigPanel();
+const expiryReminderPanel = new ExpiryReminderPanel((summary) => {
+  serverList?.setRemindDaysBefore(summary.remind_days_before);
+});
 
 document.getElementById('ai-config-btn')?.addEventListener('click', () => {
   aiConfigPanel.show();
+});
+
+document.getElementById('expiry-reminder-btn')?.addEventListener('click', () => {
+  expiryReminderPanel.open();
 });
 
 document.getElementById('mobile-shortcuts-config-btn')?.addEventListener('click', () => {
@@ -796,46 +801,6 @@ function syncThemeSelectors(value: string): void {
   userThemeSegmentedControl?.syncFromSelect(value, true);
 }
 
-// 兼容全局/测试文件导入 input
-const globalImportThemeInput = document.getElementById('import-theme-input') as HTMLInputElement | null;
-globalImportThemeInput?.addEventListener('change', async (e) => {
-  const file = (e.target as HTMLInputElement).files?.[0];
-  if (!file) return;
-  if (file.size > THEME_MAX_BYTES) {
-    notify(t('theme.importFailed'), { title: t('theme.importTitle'), variant: 'danger' });
-    globalImportThemeInput.value = '';
-    return;
-  }
-
-  try {
-    const text = await file.text();
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(text);
-    } catch {
-      notify(t('theme.invalidJson'), { title: t('theme.importTitle'), variant: 'danger' });
-      return;
-    }
-
-    const data = normalizeImportedTheme(rawJson);
-    if (!data) {
-      notify(t('theme.importFailed'), { title: t('theme.importTitle'), variant: 'danger' });
-      return;
-    }
-
-    const baseFileName = file.name.replace(/\.[^/.]+$/, '').trim();
-    const themeName = data.name || baseFileName || t('theme.custom');
-    const newItem = await customThemeStore.addTheme(themeName, data);
-    await customThemeStore.selectTheme(newItem.id);
-    handleThemeSelection(CUSTOM_THEME_VALUE);
-    notify(t('theme.importSuccess'), { variant: 'success' });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : t('theme.importFailed');
-    notify(msg, { title: t('theme.importTitle'), variant: 'danger' });
-  }
-  globalImportThemeInput.value = '';
-});
-
 // 监听自定义主题仓库变动：若全部主题被删除且当前处于自定义主题，自动回退到内置主题
 customThemeStore.subscribe(() => {
   const current = localStorage.getItem('cloudssh_theme_selection');
@@ -923,25 +888,6 @@ async function saveThemeToCloud(
   }
 }
 
-/** 登录态下回归内置主题时删除云端自定义主题槽（幂等：无行也成功） */
-export async function clearCloudTheme(): Promise<boolean> {
-  try {
-    const response = await fetch('/api/user/theme', { method: 'DELETE' });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
-/** 清除本地自定义主题缓存并从选择器移除自定义项（不影响当前生效的内置主题） */
-export function removeCustomThemeLocally(): void {
-  localStorage.removeItem('cloudssh_imported_theme');
-  for (const selector of themeSelectors) {
-    selector.querySelector(`option[value="${CUSTOM_THEME_VALUE}"]`)?.remove();
-  }
-  userThemeSegmentedControl?.removeCustomButton();
-}
-
 /**
  * 登录后恢复账号主题。新浏览器没有本地选择时自动启用云端主题；
  * 已明确选择内置主题的当前浏览器只缓存云端主题，不强制覆盖本地选择。
@@ -951,9 +897,9 @@ async function restoreCloudTheme(
   expectedSelectionRevision: number
 ): Promise<void> {
   try {
-    const ok = await customThemeStore.fetchFromCloud();
-    if (ok) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
+    const result = await customThemeStore.fetchFromCloud();
+    if (result === 'unavailable' || themeSelectionRevision !== expectedSelectionRevision) return;
+    if (result === 'restored') {
       const active = customThemeStore.getActiveTheme();
       if (active) {
         localStorage.setItem('cloudssh_imported_theme', JSON.stringify(active.data));
@@ -964,23 +910,6 @@ async function restoreCloudTheme(
         if (active) {
           applyImportedTheme(active.data);
         }
-        syncThemeSelectors(CUSTOM_THEME_VALUE);
-      }
-      return;
-    }
-
-    const response = await fetch('/api/user/theme');
-    if (!response.ok) return;
-    const payload = (await response.json()) as { theme?: unknown };
-    const cloudTheme = normalizeImportedTheme(payload.theme);
-
-    if (cloudTheme) {
-      if (themeSelectionRevision !== expectedSelectionRevision) return;
-      localStorage.setItem('cloudssh_imported_theme', JSON.stringify(cloudTheme));
-      ensureCustomOption();
-      if (initialSelection === null || initialSelection === CUSTOM_THEME_VALUE) {
-        localStorage.setItem('cloudssh_theme_selection', CUSTOM_THEME_VALUE);
-        applyImportedTheme(cloudTheme);
         syncThemeSelectors(CUSTOM_THEME_VALUE);
       }
       return;
@@ -1017,29 +946,33 @@ function initPointerSpecularTracking(): void {
 
   let rafId: number | null = null;
   let targetCard: HTMLElement | null = null;
-  let px = 50;
-  let py = 0;
+  let pointerX = 0;
+  let pointerY = 0;
 
   document.addEventListener(
     'pointermove',
     (e: PointerEvent) => {
       const card = (e.target as HTMLElement | null)?.closest?.(
-        '.server-card, .cyber-box, .sftp-entry'
+        '.server-card, .sftp-entry'
       ) as HTMLElement | null;
       if (!card) {
         targetCard = null;
         return;
       }
-      const rect = card.getBoundingClientRect();
       targetCard = card;
-      px = Math.round(((e.clientX - rect.left) / rect.width) * 100);
-      py = Math.round(((e.clientY - rect.top) / rect.height) * 100);
+      pointerX = e.clientX;
+      pointerY = e.clientY;
 
       if (rafId === null) {
         rafId = requestAnimationFrame(() => {
           if (targetCard) {
-            targetCard.style.setProperty('--mx', `${px}%`);
-            targetCard.style.setProperty('--my', `${py}%`);
+            const rect = targetCard.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              const px = Math.round(((pointerX - rect.left) / rect.width) * 100);
+              const py = Math.round(((pointerY - rect.top) / rect.height) * 100);
+              targetCard.style.setProperty('--mx', `${px}%`);
+              targetCard.style.setProperty('--my', `${py}%`);
+            }
           }
           rafId = null;
         });
@@ -1123,12 +1056,8 @@ async function init(): Promise<void> {
     });
   }
 
-  const drawerBar = document.getElementById('terminal-drawer-segmented-bar');
-  if (drawerBar) {
-    initTerminalDrawerControl();
+  initTerminalDrawerControl();
   mcpManager.init();
-  mobileDevicesManager.init();
-  }
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
@@ -1138,7 +1067,7 @@ async function init(): Promise<void> {
 
   document.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('#agent-close-btn, #sftp-close-btn, #snippet-close-btn')) {
+    if (target?.closest('#agent-close-btn, [data-sftp-close-btn], #snippet-close-btn')) {
       setTimeout(() => syncDrawerSegmentedControl(), 50);
     }
   });
@@ -1177,6 +1106,8 @@ async function init(): Promise<void> {
     finishAppLoading();
     return;
   }
+
+  initPwa();
 
   // #password-setup：单管理员密码登录生成器直路由（全模式可用）。GitHub 模式
   // 页脚不展示生成器入口（升级零感知），切换密码模式/轮换密码均经此 URL

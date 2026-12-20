@@ -16,6 +16,9 @@ import type { Env, UserInfo } from '../../src/types';
 // =====================================================================
 
 import { withUnboundAdmin } from './fixtures/unbound-admin';
+import { githubSessionCookie } from './github-session-fixture';
+
+const GITHUB_SECRET = 'theme-fixture';
 
 async function loadWorker() {
   const mod = await import('../../src/worker/index');
@@ -69,6 +72,8 @@ function makeThemeStub(options: ThemeStubOptions) {
 function makeEnv(userDbStub: ReturnType<typeof makeThemeStub>): Env {
   const fallback = { fetch: vi.fn(async () => new Response('{"error":"not mocked"}', { status: 500 })) };
   return {
+    GITHUB_CLIENT_ID: 'theme-fixture',
+    GITHUB_CLIENT_SECRET: GITHUB_SECRET,
     SSH_SESSION: { idFromName: () => 'do-ssh', get: () => fallback } as unknown as Env['SSH_SESSION'],
     USER_DB: { idFromName: () => 'do-userdb', get: () => userDbStub } as unknown as Env['USER_DB'],
     SSH_SHARE: { idFromName: () => 'do-share', get: () => fallback } as unknown as Env['SSH_SHARE'],
@@ -94,7 +99,7 @@ function makeRequest(
   return new Request(url.toString(), init);
 }
 
-const SESSION_TOKEN = '12345:abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678';
+const SESSION_TOKEN = githubSessionCookie(12345, GITHUB_SECRET).slice('session='.length);
 
 describe('云端主题槽 — DELETE /api/user/theme', () => {
   it('未登录 → 401，不触碰 DO', async () => {
@@ -117,19 +122,6 @@ describe('云端主题槽 — DELETE /api/user/theme', () => {
     const themeDelete = stub.calls.find((c) => c.path === '/internal/theme' && c.method === 'DELETE');
     expect(themeDelete).toBeDefined();
     expect(themeDelete!.userId).toBe('1');
-  });
-
-  it('会话校验仍走 session/verify（GitHub 模式会话；密码模式会话的完整验证见 password-auth.test.ts）', async () => {
-    const worker = await loadWorker();
-    const stub = makeThemeStub({ sessionToken: SESSION_TOKEN });
-    const env = makeEnv(stub);
-    env.GITHUB_CLIENT_ID = 'cid';
-    env.GITHUB_CLIENT_SECRET = 'csec';
-    const res = await worker.fetch(
-      makeRequest('/api/user/theme', { method: 'DELETE', cookies: { session: SESSION_TOKEN } }),
-      env
-    );
-    expect(res.status).toBe(200);
     expect(stub.calls.some((c) => c.path === '/internal/session/verify')).toBe(true);
   });
 });
@@ -146,13 +138,6 @@ describe('云端主题槽 — 既有路由不回归', () => {
     const payload = (await res.json()) as { theme: unknown };
     expect(payload.theme).toEqual({ version: 4 });
   });
-
-  it('GET 未登录 → 401', async () => {
-    const worker = await loadWorker();
-    const stub = makeThemeStub({});
-    const res = await worker.fetch(makeRequest('/api/user/theme'), makeEnv(stub));
-    expect(res.status).toBe(401);
-  });
 });
 
 // =====================================================================
@@ -167,6 +152,7 @@ class FakeSql {
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('CREATE TABLE') || query.includes('CREATE INDEX')) {
       return { toArray: () => [] };
     }

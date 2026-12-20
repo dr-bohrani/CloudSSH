@@ -8,17 +8,24 @@ vi.mock('../../src/worker/ip-geo', () => ({
   inferLocationHint: inferLocationHintMock,
 }));
 
+import {
+  deserializeServerRow,
+  normalizeServerTags,
+  parseStoredServerTags,
+  serializeServerTags,
+} from '../../src/worker/server-tags';
 import { UserDBDO } from '../../src/worker/user-db';
 
 class FakeSql {
   statements: Array<{ query: string; values: unknown[] }> = [];
-  storedTags = '["production","apac"]';
+  private updates: Record<string, unknown> = {};
 
   constructor(private readonly serverOverrides: Record<string, unknown> = {}) {}
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
 
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
         toArray: () => [{ name: 'region' }, { name: 'inferred_hint' }],
@@ -31,9 +38,19 @@ class FakeSql {
       return { toArray: () => [{ user_id: 7, jump_server_id: null, cf_ssh_ca_team: null }] };
     }
     if (query.startsWith('UPDATE servers SET')) {
-      const tagsIndex = query.split(', ').findIndex((part) => part.includes('tags = ?'));
-      if (tagsIndex >= 0) this.storedTags = String(values[tagsIndex]);
-      return { toArray: () => [] };
+      const [assignments, filter] = query.slice('UPDATE servers SET '.length).split(' WHERE ');
+      const scoped = filter.includes('AND user_id = ?');
+      const row = this.serverRow();
+      if (values.at(scoped ? -2 : -1) !== row.id || (scoped && values.at(-1) !== row.user_id)) {
+        return { toArray: () => [] };
+      }
+      let parameter = 0;
+      for (const assignment of assignments.split(', ')) {
+        const [column, value] = assignment.split(' = ');
+        if (value === '?') this.updates[column] = values[parameter++];
+        if (value === 'NULL') this.updates[column] = null;
+      }
+      return { toArray: () => filter.includes('RETURNING') ? [this.serverRow()] : [] };
     }
     if (
       query.includes('FROM servers WHERE user_id = ?') ||
@@ -61,12 +78,13 @@ class FakeSql {
       auth_method: 'publickey',
       region: null,
       inferred_hint: 'apac',
-      tags: this.storedTags,
+      tags: '["production","apac"]',
       os: 'ubuntu',
       created_at: '',
       updated_at: '',
       jump_server_id: null,
       ...this.serverOverrides,
+      ...this.updates,
     };
   }
 }
@@ -661,5 +679,22 @@ describe('UserDB server OS detection', () => {
       new Request('http://internal/internal/servers?user_id=7')
     );
     await expect(response.json()).resolves.toEqual([expect.objectContaining({ os: 'ubuntu' })]);
+  });
+});
+
+describe('server tags pure helpers', () => {
+  it('normalizes, deduplicates, limits, and round-trips SQLite JSON tags', () => {
+    expect(normalizeServerTags([' Production ', 'production', 'data   base', '', 42])).toEqual([
+      'Production',
+      'data base',
+    ]);
+    expect(normalizeServerTags(Array.from({ length: 12 }, (_, i) => `tag-${i}`))).toHaveLength(10);
+    const stored = serializeServerTags('production， database,production');
+    expect(parseStoredServerTags(stored)).toEqual(['production', 'database']);
+    expect(parseStoredServerTags('legacy, tag')).toEqual(['legacy', 'tag']);
+    expect(deserializeServerRow({ id: 1, tags: '["prod","apac"]' })).toEqual({
+      id: 1,
+      tags: ['prod', 'apac'],
+    });
   });
 });

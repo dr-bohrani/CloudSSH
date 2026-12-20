@@ -12,7 +12,8 @@ const servers = Array.from({ length: 30 }, (_, index) => ({
   region: null,
   inferred_hint: 'apac',
   os: index === 0 ? 'ubuntu' : null,
-  tags: index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
+  tags: index === 0 ? ['production', 'apac', 'Canary "Blue"'] :
+    index === 2 ? [] : index % 2 === 0 ? ['production', 'apac'] : ['staging'],
   created_at: '',
   updated_at: '',
 }));
@@ -220,6 +221,32 @@ test('paginates after filtering and resets to the first page', async ({ page }) 
   await page.locator('#server-search').fill('Server 01');
   await expect(page.locator('.server-card')).toHaveCount(1);
   await expect(page.locator('.server-card')).toContainText('#production');
+
+  await page.locator('#server-search').clear();
+  await page.locator('#server-tag-filter').selectOption('Canary "Blue"');
+  await expect(page.locator('.server-card')).toHaveCount(1);
+  await expect(page.locator('.server-card')).toContainText('Canary "Blue"');
+});
+
+test('关闭或切换服务器后清除上一次创建的分享链接', async ({ page }) => {
+  await page.route('**/api/config', (route) => route.fulfill({ json: {
+    authMode: 'github', githubAuthEnabled: true, githubAuthRequired: true,
+    turnstileEnabled: false, sshSharingEnabled: true,
+  } }));
+  const url = 'https://example.test/#fixture';
+  await page.route('**/api/servers/*/shares', (route) => route.fulfill({
+    json: route.request().method() === 'POST' ? { url } : [],
+  }));
+
+  await page.goto('/?lang=en-US');
+  await page.locator('#share-1').click();
+  await page.locator('#share-create-btn').click();
+  await expect(page.locator('#share-created-url')).toHaveValue(url);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#share-created-url')).toHaveCount(0);
+  await page.locator('#share-2').click();
+  await expect(page.locator('#share-manager-server')).toHaveText('Server 02');
+  await expect(page.locator('#share-created-link')).toBeHidden();
 });
 
 test('有无标签的同排服务器卡片将操作按钮对齐到底部', async ({ page }) => {
@@ -439,4 +466,86 @@ test('CF 隧道模式：表单隐藏端口字段、卡片仅展示域名、保�
   await expect(update).toBeEnabled();
   await page.locator('#server-cf-client-secret').fill('');
   await expect(update).toBeDisabled();
+});
+
+test('中英文模式下 SSH 与 RDP 卡片的最近连接行单行对齐、无多余空白且不截断', async ({ page }) => {
+  const yesterday = Date.now() - 86_400_000;
+  const rdpId = '12345678-1234-1234-1234-123456789abc';
+  await page.route('**/api/config', (route) =>
+    route.fulfill({
+      json: {
+        authMode: 'github',
+        githubAuthEnabled: true,
+        githubAuthRequired: true,
+        turnstileEnabled: false,
+        rdpEnabled: true,
+      },
+    })
+  );
+  await page.route('**/api/servers', (route) =>
+    route.fulfill({
+      json: [
+        { ...servers[0], name: 'LXC-HK', host: '151.242.1.2', port: 45407, last_connected_at: yesterday },
+      ],
+    })
+  );
+  await page.route('**/api/rdp/profiles', (route) =>
+    route.fulfill({
+      json: {
+        profiles: [
+          {
+            id: rdpId,
+            revision: 1,
+            name: '测试服务器',
+            host: '59.110.1.2',
+            port: 3389,
+            username: 'Administrator',
+            route: 'direct',
+            tags: ['测试'],
+            hasLogin: true,
+            fingerprint: 'ab'.repeat(32),
+            last_connected_at: yesterday,
+          },
+        ],
+      },
+    })
+  );
+
+  for (const [lang, expectedLabel, expectedPrefix] of [
+    ['en-US', 'Last connected', 'Yesterday '],
+    ['zh-CN', '最近连接', '昨天 '],
+  ] as const) {
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await page.goto(`/?lang=${lang}`);
+    await expect(page.locator('#card-1')).toBeVisible();
+    await expect(page.locator(`#rdp-card-${rdpId}`)).toBeVisible();
+
+    for (const cardId of ['#card-1', `#rdp-card-${rdpId}`]) {
+      const row = page
+        .locator(`${cardId} .server-card-meta-row`)
+        .filter({ hasText: expectedLabel });
+      await expect(row).toHaveCount(1);
+      const metrics = await row.evaluate(async (el) => {
+        await document.fonts.ready;
+        const [label, value] = Array.from(el.children) as HTMLElement[];
+        const labelRect = label.getBoundingClientRect();
+        const valueRect = value.getBoundingClientRect();
+        const lineHeight = parseFloat(getComputedStyle(label).lineHeight) || 16;
+        return {
+          labelHeight: labelRect.height,
+          lineHeight,
+          gap: Math.round(valueRect.left - labelRect.right),
+          valueText: value.textContent ?? '',
+          valueTitle: value.getAttribute('title') ?? '',
+          valueTruncated: value.scrollWidth > value.clientWidth + 1,
+        };
+      });
+      expect(metrics.labelHeight).toBeLessThanOrEqual(metrics.lineHeight * 1.4);
+      expect(metrics.gap).toBeGreaterThanOrEqual(6);
+      expect(metrics.gap).toBeLessThanOrEqual(12);
+      expect(metrics.valueText).toContain(expectedPrefix);
+      expect(metrics.valueTitle).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \(/);
+      expect(metrics.valueTruncated).toBe(false);
+    }
+  }
 });

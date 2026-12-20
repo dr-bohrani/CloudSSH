@@ -1,10 +1,8 @@
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
-async function mountList(page: Page, count = 6) {
-  await mockAnonymousSession(page);
+async function mountList(page: Page, count = 6, path = '/files') {
   await page.goto('/?lang=en-US');
-  await page.evaluate(async (count) => {
+  await page.evaluate(async ({ count, path }) => {
     const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
     const panel = new SFTPPanel(() => null);
     panel.bindEvents();
@@ -17,20 +15,22 @@ async function mountList(page: Page, count = 6) {
       permissionsRaw: 0o100644, modifiedTime: index, isDir: false, isLink: false,
     }));
     const opened: string[] = [];
+    const sentFrames: Array<Record<string, unknown>> = [];
     panel.openEntry = async (entry: { name: string }) => { opened.push(entry.name); };
-    panel.sendJSON = () => {};
-    panel.handleMessage({ type: 'sftp_list_result', path: '/files', entries });
+    panel.sendJSON = (frame: Record<string, unknown>) => { sentFrames.push(frame); };
+    panel.handleMessage({ type: 'sftp_list_result', path, entries });
     (window as any).__listPanel = panel;
     (window as any).__listEntries = entries;
     (window as any).__listOpened = opened;
-  }, count);
+    (window as any).__listSentFrames = sentFrames;
+  }, { count, path });
 }
 
 async function selectedNames(page: Page) {
-  const names = await page.locator('#sftp-entries [aria-selected="true"]').evaluateAll(
+  const names = await page.locator('[data-sftp-entries] [aria-selected="true"]').evaluateAll(
     (rows) => rows.map((row) => (row as HTMLElement).dataset.name).sort()
   );
-  const highlighted = await page.locator('#sftp-entries .bg-surface-variant').evaluateAll(
+  const highlighted = await page.locator('[data-sftp-entries] .bg-surface-variant').evaluateAll(
     (rows) => rows.map((row) => (row as HTMLElement).dataset.name).sort()
   );
   expect(highlighted).toEqual(names);
@@ -38,7 +38,7 @@ async function selectedNames(page: Page) {
 }
 
 const row = (page: Page, index: number) =>
-  page.locator(`#sftp-entries [data-name="file-${String(index).padStart(4, '0')}.txt"]`);
+  page.locator(`[data-sftp-entries] [data-name="file-${String(index).padStart(4, '0')}.txt"]`);
 
 test('nested row targets preserve single, Ctrl/Cmd, Shift and context-menu selection', async ({ page }) => {
   await mountList(page);
@@ -55,8 +55,19 @@ test('nested row targets preserve single, Ctrl/Cmd, Shift and context-menu selec
   await page.evaluate(() => (window as any).__listPanel.hideContextMenu());
   await row(page, 5).locator('span').nth(1).click({ button: 'right' });
   expect(await selectedNames(page)).toEqual(['file-0005.txt']);
-  await page.locator('#sftp-context-menu > div').first().click();
+  await page.locator('[data-sftp-context-menu] > button').first().click();
   expect(await page.evaluate(() => (window as any).__listOpened)).toEqual(['file-0005.txt']);
+
+  await row(page, 1).focus();
+  await page.keyboard.press('Shift+F10');
+  const contextMenu = page.getByRole('menu');
+  const items = contextMenu.getByRole('menuitem');
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(items.nth(1)).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(contextMenu).toHaveCount(0);
+  await expect(row(page, 1)).toBeFocused();
 });
 
 test('Shift-click on actual filename text selects rows, not browser text', async ({ page }) => {
@@ -73,9 +84,9 @@ test('Shift-click on actual filename text selects rows, not browser text', async
 test('sort and refresh keep highlights aligned and open the current row exactly once', async ({ page }) => {
   await mountList(page);
   await row(page, 2).click();
-  await page.locator('#sftp-sort-size').click();
+  await page.locator('[data-sftp-sort-size]').click();
   expect(await selectedNames(page)).toEqual(['file-0002.txt']);
-  await page.locator('#sftp-entries .sftp-entry').first().locator('span').nth(1).dblclick();
+  await page.locator('[data-sftp-entries] .sftp-entry').first().locator('span').nth(1).dblclick();
   expect(await page.evaluate(() => (window as any).__listOpened)).toEqual(['file-0005.txt']);
   await page.evaluate(() => {
     const panel = (window as any).__listPanel;
@@ -83,7 +94,7 @@ test('sort and refresh keep highlights aligned and open the current row exactly 
       panel.handleMessage({ type: 'sftp_list_result', path: '/files', entries: (window as any).__listEntries });
     }
   });
-  await page.locator('#sftp-entries .sftp-entry').last().locator('span').first().dblclick();
+  await page.locator('[data-sftp-entries] .sftp-entry').last().locator('span').first().dblclick();
   expect(await page.evaluate(() => (window as any).__listOpened)).toEqual(['file-0005.txt', 'file-0000.txt']);
   expect(await selectedNames(page)).toEqual(['file-0000.txt']);
 });
@@ -100,8 +111,8 @@ test('select-all, empty refresh and disposal do not retain stale row state', asy
     panel.handleMessage({ type: 'sftp_list_result', path: '/empty', entries: [] });
   });
   await page.keyboard.press('ControlOrMeta+A');
-  await expect(page.locator('#sftp-entries .sftp-entry')).toHaveCount(0);
-  await expect(page.locator('#sftp-download-btn')).toBeDisabled();
+  await expect(page.locator('[data-sftp-entries] .sftp-entry')).toHaveCount(0);
+  await expect(page.locator('[data-sftp-download-btn]')).toBeDisabled();
   expect(await page.evaluate(() => (window as any).__listPanel.selectedEntries.size)).toBe(0);
   await page.evaluate(() => {
     const oldPanel = (window as any).__listPanel;
@@ -126,8 +137,18 @@ test('select-all, empty refresh and disposal do not retain stale row state', asy
   })).toEqual([0, 0, 0]);
 });
 
-test('large-list work measurement (timings are evidence, not CI thresholds)', async ({ page }, testInfo) => {
-  await mockAnonymousSession(page);
+test('breadcrumbs navigate directly and new-file button opens creation dialog', async ({ page }) => {
+  await mountList(page, 2, '/var/log/nginx');
+  const breadcrumbs = page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item');
+  await expect(breadcrumbs).toHaveCount(4);
+  await page.locator('[data-sftp-breadcrumbs] .sftp-crumb-item[data-path="/var"]').click();
+  const frames = await page.evaluate(() => (window as any).__listSentFrames);
+  expect(frames).toContainEqual(expect.objectContaining({ type: 'sftp_list', path: '/var' }));
+  await page.click('[data-sftp-new-file-btn]');
+  await expect(page.locator('dialog.app-dialog')).toBeVisible();
+});
+
+test('large-list event delegation registers fixed host listeners and updates ARIA deltas only', async ({ page }) => {
   await page.goto('/?lang=en-US');
   const metrics = await page.evaluate(async () => {
     const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
@@ -138,7 +159,7 @@ test('large-list work measurement (timings are evidence, not CI thresholds)', as
     EventTarget.prototype.addEventListener = function (type, listener, options) {
       if (this instanceof Element && ['click', 'dblclick', 'contextmenu'].includes(type)) {
         if (this.classList.contains('sftp-entry')) rowRegistrations++;
-        if (this.id === 'sftp-entries') hostRegistrations++;
+        if (this.hasAttribute('data-sftp-entries')) hostRegistrations++;
       }
       return originalAdd.call(this, type, listener, options);
     };
@@ -155,7 +176,7 @@ test('large-list work measurement (timings are evidence, not CI thresholds)', as
     refresh();
     const registrationsOnRefresh = rowRegistrations - registrationsPerRender;
     EventTarget.prototype.addEventListener = originalAdd;
-    const list = document.querySelector('#sftp-entries')!;
+    const list = document.querySelector('[data-sftp-entries]')!;
     const originalSet = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function (name, value) {
       if (name === 'aria-selected' && this.classList.contains('sftp-entry')) ariaWrites++;
@@ -173,35 +194,24 @@ test('large-list work measurement (timings are evidence, not CI thresholds)', as
     click(1);
     const writesUnchangedClick = ariaWrites;
     Element.prototype.setAttribute = originalSet;
-    // Do not include instrumentation overhead in timing samples.
-    panel.clearSelection();
-    await document.fonts.ready;
-    const renderMs: number[] = [];
-    for (let index = 0; index < 12; index++) {
-      const start = performance.now();
-      refresh();
-      if (index >= 2) renderMs.push(performance.now() - start);
-      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    }
-    const start = performance.now();
-    for (let index = 0; index < 100; index++) click(index % 2);
-    const clickMs = (performance.now() - start) / 100;
-    const result = {
-      rows: list.children.length, registrationsPerRender, registrationsOnRefresh, hostRegistrations,
-      writesFirstClick, writesNextClick, writesUnchangedClick,
-      renderMedianMs: renderMs.sort((a, b) => a - b)[Math.floor(renderMs.length / 2)], clickMeanMs: clickMs,
-    };
     panel.dispose();
-    return result;
+    return {
+      rows: list.children.length,
+      registrationsPerRender,
+      registrationsOnRefresh,
+      hostRegistrations,
+      writesFirstClick,
+      writesNextClick,
+      writesUnchangedClick,
+    };
   });
-  await testInfo.attach('sftp-list-work', {
-    body: Buffer.from(JSON.stringify(metrics, null, 2)), contentType: 'application/json',
+  expect(metrics).toEqual({
+    rows: 2000,
+    registrationsPerRender: 0,
+    registrationsOnRefresh: 0,
+    hostRegistrations: 3,
+    writesFirstClick: 1,
+    writesNextClick: 2,
+    writesUnchangedClick: 0,
   });
-  expect(metrics.rows).toBe(2000);
-  expect(metrics.registrationsPerRender).toBe(0);
-  expect(metrics.registrationsOnRefresh).toBe(0);
-  expect(metrics.hostRegistrations).toBe(3);
-  expect(metrics.writesFirstClick).toBe(1);
-  expect(metrics.writesNextClick).toBe(2);
-  expect(metrics.writesUnchangedClick).toBe(0);
 });

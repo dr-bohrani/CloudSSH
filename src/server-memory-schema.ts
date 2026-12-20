@@ -194,6 +194,8 @@ export function normalizeBatchDeleteKnowledgeInput(input: unknown):
   return { ok: true, value: { ids: Array.from(new Set(validIds)) } };
 }
 
+let timeFormatter: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined;
+
 function getTimeParts(timestamp: number, timeZone?: string) {
   if (!timeZone) {
     const d = new Date(timestamp);
@@ -208,18 +210,13 @@ function getTimeParts(timestamp: number, timeZone?: string) {
     };
   }
   try {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-      hour12: false,
-      weekday: 'short',
-    });
-    const parts = formatter.formatToParts(new Date(timestamp));
+    if (timeFormatter?.timeZone !== timeZone) {
+      timeFormatter = { timeZone, formatter: new Intl.DateTimeFormat('en-US', {
+        timeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric',
+        minute: 'numeric', second: 'numeric', hour12: false, weekday: 'short',
+      }) };
+    }
+    const parts = timeFormatter.formatter.formatToParts(new Date(timestamp));
     const map: Record<string, string> = {};
     for (const p of parts) {
       map[p.type] = p.value;
@@ -340,4 +337,50 @@ export function formatTimestampWithRelative(
   }
 
   return relative ? `${y}-${m}-${d} ${hh}:${mm} (${relative})` : `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+/**
+ * 格式化服务器卡片的紧凑最近连接时间，避免窄卡片与多语言标签下出现折行或截断；
+ * 完整日期与相对时间仍由 formatTimestampWithRelative 提供给 title 提示。
+ */
+export function formatCompactTimestamp(
+  timestamp: number,
+  baseTimestamp: number = Date.now(),
+  locale: MemoryLocale = 'zh-CN',
+  timeZone?: string
+): string {
+  const isEn = locale === 'en-US';
+  const targetParts = getTimeParts(timestamp, timeZone);
+  const baseParts = getTimeParts(baseTimestamp, timeZone);
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const y = targetParts.year;
+  const m = pad(targetParts.month);
+  const d = pad(targetParts.day);
+  const hh = pad(targetParts.hours);
+  const mm = pad(targetParts.minutes);
+
+  const startOfTarget = new Date(
+    Date.UTC(targetParts.year, targetParts.month - 1, targetParts.day)
+  ).getTime();
+  const startOfBase = new Date(
+    Date.UTC(baseParts.year, baseParts.month - 1, baseParts.day)
+  ).getTime();
+  const dayDiff = Math.round((startOfBase - startOfTarget) / 86_400_000);
+
+  if (dayDiff === 0) return `${isEn ? 'Today' : '今天'} ${hh}:${mm}`;
+  if (dayDiff === 1) return `${isEn ? 'Yesterday' : '昨天'} ${hh}:${mm}`;
+  if (dayDiff === 2) return isEn ? `2 days ago, ${hh}:${mm}` : `前天 ${hh}:${mm}`;
+
+  const sameYear = targetParts.year === baseParts.year;
+  if (dayDiff > 2 && dayDiff <= 30 && sameYear) {
+    const relative = isEn
+      ? `${dayDiff} days ago`
+      : locale === 'zh-TW'
+        ? `${dayDiff} 天前`
+        : `${dayDiff}天前`;
+    return `${relative} (${m}-${d})`;
+  }
+
+  return sameYear ? `${m}-${d} ${hh}:${mm}` : `${y}-${m}-${d} ${hh}:${mm}`;
 }

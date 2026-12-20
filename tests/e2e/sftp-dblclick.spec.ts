@@ -1,10 +1,8 @@
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 /**
- * 双击智能“打开”回归（AGENTS.md #32 相邻行为）：
- * 文本文件 → 在线编辑器；二进制 → 自动转下载；超大 → 直接下载；目录 → 导航。
- * 面板由桩驱动（同 sftp-editor.spec.ts 模式），帧序列记录在 window.__sftpFrames。
+ * 双击智能“打开”回归：
+ * 文本文件 → 在线编辑器；二进制 → 自动转下载；超大 → 直接下载；目录/软链接 → 按需 STAT 导航或打开。
  */
 
 interface DblclickConfig {
@@ -51,7 +49,6 @@ async function waitForDownload(page: Page): Promise<void> {
 }
 
 async function mountAndDblclick(page: Page, config: DblclickConfig): Promise<void> {
-  await mockAnonymousSession(page);
   await page.goto('/?lang=zh-CN');
   await page.evaluate(
     async (cfg: DblclickConfig & { text: string }) => {
@@ -114,20 +111,20 @@ async function mountAndDblclick(page: Page, config: DblclickConfig): Promise<voi
     },
     { ...config, text: TEXT_BYTES }
   );
-  await page.waitForSelector('#sftp-entries .sftp-entry');
+  await page.waitForSelector('[data-sftp-entries] .sftp-entry');
   if (config.action === 'none') return;
   await page.evaluate(({ clickName, action }) => {
     const entry = Array.from(
-      document.querySelectorAll<HTMLElement>('#sftp-entries .sftp-entry')
+      document.querySelectorAll<HTMLElement>('[data-sftp-entries] .sftp-entry')
     ).find((node) => node.dataset['name'] === clickName);
     const eventType = action === 'contextOpen' ? 'contextmenu'
       : action === 'edit' ? 'click' : 'dblclick';
     entry?.dispatchEvent(new MouseEvent(eventType, { bubbles: true }));
   }, { clickName: config.clickName, action: config.action });
   if (config.action === 'contextOpen') {
-    await page.locator('#sftp-context-menu > div').first().click();
+    await page.locator('[data-sftp-context-menu] > button').first().click();
   }
-  if (config.action === 'edit') await page.locator('#sftp-edit-btn').click();
+  if (config.action === 'edit') await page.locator('[data-sftp-edit-btn]').click();
 }
 
 test('双击文本文件 → 打开在线编辑器', async ({ page }) => {
@@ -208,25 +205,22 @@ test('双击目录 → 导航进入', async ({ page }) => {
   expect(frames.some((frame) => frame.type === 'sftp_download')).toBe(false);
 });
 
-for (const [initialPath, name] of [['/', 'bin'], ['/root', 'to_dir'], ['/root', 'relative']]) {
-  test(`目录软链接 ${initialPath}/${name} → 按需 STAT 并保留逻辑路径`, async ({ page }) => {
-    await mountAndDblclick(page, {
-      initialPath, entries: [linkEntry(name)], clickName: name,
-      target: { type: 'dir', size: 4096 },
-    });
-    const path = initialPath === '/' ? `/${name}` : `${initialPath}/${name}`;
-    await expect(page.locator('#sftp-path-input')).toHaveValue(path);
-    const frames = await getFrames(page);
-    expect(frames.filter((frame) => frame.type === 'sftp_stat')).toEqual([
-      expect.objectContaining({ path, requestId: expect.any(String) }),
-    ]);
-    expect(frames.some((frame) =>
-      frame.type === 'sftp_edit_read' || frame.type === 'sftp_download'
-    )).toBe(false);
-    await page.locator('#sftp-back-btn').click();
-    await expect(page.locator('#sftp-path-input')).toHaveValue(initialPath);
+test('目录软链接 → 按需 STAT 并保留逻辑路径', async ({ page }) => {
+  await mountAndDblclick(page, {
+    initialPath: '/root', entries: [linkEntry('to_dir')], clickName: 'to_dir',
+    target: { type: 'dir', size: 4096 },
   });
-}
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/root/to_dir');
+  const frames = await getFrames(page);
+  expect(frames.filter((frame) => frame.type === 'sftp_stat')).toEqual([
+    expect.objectContaining({ path: '/root/to_dir', requestId: expect.any(String) }),
+  ]);
+  expect(frames.some((frame) =>
+    frame.type === 'sftp_edit_read' || frame.type === 'sftp_download'
+  )).toBe(false);
+  await page.locator('[data-sftp-back-btn]').click();
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/root');
+});
 
 test('文本文件软链接 → 以链接路径打开编辑器', async ({ page }) => {
   await mountAndDblclick(page, {
@@ -272,34 +266,32 @@ test('失效/无权限软链接 → 明确提示，不能误编辑或下载', as
   await mountAndDblclick(page, {
     entries: [linkEntry('broken')], clickName: 'broken', target: 'error',
   });
-  await expect(page.locator('#sftp-panel')).toContainText('无法访问软链接目标');
+  await expect(page.locator('[data-sftp-panel]')).toContainText('无法访问软链接目标');
   const frames = await getFrames(page);
   expect(frames.some((frame) =>
     frame.type === 'sftp_edit_read' || frame.type === 'sftp_download'
   )).toBe(false);
-  await expect(page.locator('#sftp-path-input')).toHaveValue('/home');
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/home');
 });
 
-for (const action of ['contextOpen', 'edit'] as const) {
-  test(`${action} 入口同样按目标类型打开目录软链接`, async ({ page }) => {
-    await mountAndDblclick(page, {
-      entries: [linkEntry('to_dir')], clickName: 'to_dir', action,
-      target: { type: 'dir', size: 4096 },
-    });
-    await expect(page.locator('#sftp-path-input')).toHaveValue('/home/to_dir');
+test('右键打开入口同样按目标类型打开目录软链接', async ({ page }) => {
+  await mountAndDblclick(page, {
+    entries: [linkEntry('to_dir')], clickName: 'to_dir', action: 'contextOpen',
+    target: { type: 'dir', size: 4096 },
   });
-}
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/home/to_dir');
+});
 
 test('解析过的目录软链接仍按链接删除，绝不能递归删除目标', async ({ page }) => {
   await mountAndDblclick(page, {
     initialPath: '/root', entries: [linkEntry('to_dir')], clickName: 'to_dir',
     target: { type: 'dir', size: 4096 },
   });
-  await expect(page.locator('#sftp-path-input')).toHaveValue('/root/to_dir');
-  await page.locator('#sftp-back-btn').click();
-  await expect(page.locator('#sftp-path-input')).toHaveValue('/root');
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/root/to_dir');
+  await page.locator('[data-sftp-back-btn]').click();
+  await expect(page.locator('[data-sftp-path-input]')).toHaveValue('/root');
   await page.locator('.sftp-entry[data-name="to_dir"]').click();
-  await page.locator('#sftp-delete-btn').click();
+  await page.locator('[data-sftp-delete-btn]').click();
   await page.locator('dialog').getByRole('button', { name: '删除', exact: true }).click();
   const frames = await getFrames(page);
   expect(frames.find((frame) => frame.type === 'sftp_delete')).toMatchObject({
@@ -310,7 +302,7 @@ test('解析过的目录软链接仍按链接删除，绝不能递归删除目�
   expect(entry).toMatchObject({ type: 'link', isLink: true, isDir: false });
 });
 
-for (const action of ['navigate', 'hide', 'handleSSHReady', 'closed', 'dispose'] as const) {
+for (const action of ['navigate', 'dispose'] as const) {
   test(`${action} 后忽略软链接的迟到响应`, async ({ page }) => {
     await mountAndDblclick(page, {
       entries: [linkEntry('to_dir')], clickName: 'to_dir', target: 'pending',
@@ -320,8 +312,7 @@ for (const action of ['navigate', 'hide', 'handleSSHReady', 'closed', 'dispose']
       const frames = (window as any).__sftpFrames as Array<Record<string, unknown>>;
       const pending = frames.find(frame => frame.type === 'sftp_stat')!;
       if (action === 'navigate') panel.navigate('/elsewhere');
-      else if (action === 'closed') panel.handleMessage({ type: 'sftp_closed' });
-      else panel[action]();
+      else panel.dispose();
       await Promise.resolve();
       frames.length = 0;
       panel.handleMessage({

@@ -10,7 +10,7 @@ function buildMacData(seqNum: number, packet: Uint8Array): Uint8Array {
 export class SSHAESGCMCipher {
   private key: CryptoKey | null = null;
   private iv: Uint8Array;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
 
   constructor(rawKey: Uint8Array, iv: Uint8Array) {
     // Copy the IV so we own it; this is the mutable nonce state
@@ -19,13 +19,16 @@ export class SSHAESGCMCipher {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
-      { name: 'AES-GCM', length: this.rawKey.length * 8 },
+      rawKey,
+      { name: 'AES-GCM', length: rawKey.length * 8 },
       false,
       ['encrypt', 'decrypt']
     );
+    this.rawKey = null;
   }
 
   /**
@@ -44,7 +47,7 @@ export class SSHAESGCMCipher {
   private getAlgorithm(aad?: Uint8Array): Record<string, unknown> {
     const algorithm: Record<string, unknown> = {
       name: 'AES-GCM',
-      iv: this.iv,
+      iv: new Uint8Array(this.iv),
       tagLength: 128,
     };
     if (aad) {
@@ -112,7 +115,7 @@ export class SSHAESGCMCipher {
 export class SSHAESCTRCipher {
   private key: CryptoKey | null = null;
   private counter: Uint8Array;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
 
   constructor(rawKey: Uint8Array, iv: Uint8Array) {
     if (iv.length !== 16) {
@@ -123,13 +126,16 @@ export class SSHAESCTRCipher {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
-      { name: 'AES-CTR', length: this.rawKey.length * 8 },
+      rawKey,
+      { name: 'AES-CTR', length: rawKey.length * 8 },
       false,
       ['encrypt', 'decrypt']
     );
+    this.rawKey = null;
   }
 
   private incCounter(blocks: number): void {
@@ -197,7 +203,7 @@ export class SSHAESCTRCipher {
 
 export class SSHHMAC {
   private key: CryptoKey | null = null;
-  private rawKey: Uint8Array;
+  private rawKey: Uint8Array | null;
   private hash: 'SHA-1' | 'SHA-256' | 'SHA-512';
   readonly length: number;
 
@@ -218,13 +224,16 @@ export class SSHHMAC {
   }
 
   async init(): Promise<void> {
+    const rawKey = this.rawKey;
+    if (!rawKey) return;
     this.key = await crypto.subtle.importKey(
       'raw',
-      this.rawKey,
+      rawKey,
       { name: 'HMAC', hash: this.hash },
       false,
       ['sign', 'verify']
     );
+    this.rawKey = null;
   }
 
   async sign(packet: Uint8Array, seqNum: number): Promise<Uint8Array> {
@@ -236,12 +245,6 @@ export class SSHHMAC {
     if (!this.key) throw new Error('MAC not initialized');
     return crypto.subtle.verify('HMAC', this.key, expected, buildMacData(seqNum, packet));
   }
-}
-
-export const REKEY_THRESHOLD = 1 << 30;
-
-export function shouldRekey(seqNum: number): boolean {
-  return seqNum >= REKEY_THRESHOLD;
 }
 
 /**
@@ -257,36 +260,4 @@ export function base64UrlEncodeUnsigned(buffer: Uint8Array): string {
     binary += String.fromCharCode(buffer[i]);
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-/**
- * 将 SSH ECDSA 签名（包含 r 和 s 两个 mpint 格式字符串）转换为 Web Crypto 所需的原始拼接字节。
- */
-export function convertSSHECDSASig(sshSig: Uint8Array, coordBytes: number = 32): Uint8Array {
-  let offset = 0;
-  const rLen =
-    (sshSig[offset] << 24) |
-    (sshSig[offset + 1] << 16) |
-    (sshSig[offset + 2] << 8) |
-    sshSig[offset + 3];
-  offset += 4;
-  let r = sshSig.subarray(offset, offset + rLen);
-  offset += rLen;
-  const sLen =
-    (sshSig[offset] << 24) |
-    (sshSig[offset + 1] << 16) |
-    (sshSig[offset + 2] << 8) |
-    sshSig[offset + 3];
-  offset += 4;
-  let s = sshSig.subarray(offset, offset + sLen);
-
-  // Strip leading zero bytes (mpint sign extension)
-  if (r.length > coordBytes && r[0] === 0) r = r.subarray(1);
-  if (s.length > coordBytes && s[0] === 0) s = s.subarray(1);
-
-  // Pad to coordBytes each (P-256=32, P-384=48, P-521=66)
-  const result = new Uint8Array(coordBytes * 2);
-  result.set(r, coordBytes - r.length);
-  result.set(s, coordBytes * 2 - s.length);
-  return result;
 }
